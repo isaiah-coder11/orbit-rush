@@ -1,0 +1,900 @@
+          speed: ENEMY_CONFIG.bulletSpeed,
+          damage: ENEMY_CONFIG.bulletDamage,
+          radius: ENEMY_CONFIG.bulletRadius,
+          lifeMs: ENEMY_CONFIG.bulletLifeMs,
+          fromPlayer: false,
+        }),
+      );
+    }
+  }
+
+  private updatePlayerBullets(nowMs: number, dtSec: number): void {
+    for (let i = this.playerBullets.length - 1; i >= 0; i -= 1) {
+      const bullet = this.playerBullets[i];
+      bullet.update(dtSec);
+
+      if (bullet.dead) {
+        bullet.destroy();
+        this.playerBullets.splice(i, 1);
+        continue;
+      }
+
+      let hitEnemy = false;
+      for (const enemy of this.enemies) {
+        const hitRadius = enemy.collisionRadius + bullet.radius;
+
+        if (this.bulletTouchesCircle(bullet, enemy.x, enemy.y, hitRadius)) {
+          const hitX = bullet.x;
+          const hitY = bullet.y;
+          const damage = bullet.damage;
+
+          bullet.destroy();
+          this.playerBullets.splice(i, 1);
+          this.hitEnemy(enemy, damage, hitX, hitY, nowMs);
+          hitEnemy = true;
+          break;
+        }
+      }
+      if (hitEnemy) continue;
+
+      // Practice target in the tutorial sandbox takes hits from player bullets.
+      const target = this.tutorialTarget;
+      if (target && !target.defeated) {
+        const targetHitRadius = target.radius + bullet.radius;
+        if (this.bulletTouchesCircle(bullet, target.x, target.y, targetHitRadius)) {
+          const hitX = bullet.x;
+          const hitY = bullet.y;
+          const damage = bullet.damage;
+
+          bullet.destroy();
+          this.playerBullets.splice(i, 1);
+          this.hitTutorialTarget(damage, hitX, hitY);
+          continue;
+        }
+      }
+    }
+  }
+
+  private hitEnemy(enemy: Enemy, damage: number, hitX: number, hitY: number, nowMs: number): void {
+    this.spawnSpark(hitX, hitY, PALETTE.cyanBright);
+
+    if (enemy.takeDamage(damage, nowMs)) {
+      this.killEnemy(enemy);
+    }
+  }
+
+  private killEnemy(enemy: Enemy): void {
+    const index = this.enemies.indexOf(enemy);
+    if (index === -1) return;
+
+    this.enemies.splice(index, 1);
+
+    const x = enemy.x;
+    const y = enemy.y;
+    const rotation = enemy.rotation;
+    const bounty = enemy.bountyXp;
+    const isTutorialBot = enemy === this.tutorialBot;
+    if (isTutorialBot) {
+      this.tutorialBot = null;
+      this.tutorialBotDefeated = true;
+    }
+    enemy.destroy();
+
+    // Combo tracking uses the game clock so pause time does not count.
+    const now = this.stormElapsedMs;
+    if (now - this.lastKillAtMs <= 1600) this.killCombo += 1;
+    else this.killCombo = 1;
+    this.lastKillAtMs = now;
+
+    this.spawnKillEffect(x, y, rotation);
+    gameState.addKill(SCORE_CONFIG.enemyKill);
+    this.spawnKillScore(x, y, SCORE_CONFIG.enemyKill);
+    if (this.killCombo >= 2) {
+      const text =
+        this.killCombo >= 4
+          ? `x${this.killCombo} COMBO!`
+          : this.killCombo === 3
+            ? 'TRIPLE KILL!'
+            : 'DOUBLE KILL!';
+      this.spawnFloatingText(x, y - 54, text, PALETTE.amber, this.killCombo >= 4 ? '18px' : '15px');
+    }
+    this.dropBountyOrbs(x, y, bounty);
+
+    // Keep the arena populated. The tutorial bot does not respawn and normal
+    // enemies stay off until the tutorial is complete.
+    if (!isTutorialBot) {
+      this.time.delayedCall(ENEMY_CONFIG.respawnMs, () => {
+        if (gameState.phase === 'playing' && !this.tutorialActive) this.spawnEnemy();
+      });
+    }
+  }
+
+  private updateEnemyBullets(nowMs: number, dtSec: number): void {
+    for (let i = this.enemyBullets.length - 1; i >= 0; i -= 1) {
+      const bullet = this.enemyBullets[i];
+      bullet.update(dtSec);
+
+      if (bullet.dead) {
+        bullet.destroy();
+        this.enemyBullets.splice(i, 1);
+        continue;
+      }
+
+      if (!gameState.alive) continue;
+
+      const hitRadius = PLAYER_CONFIG.radius + bullet.radius;
+
+      if (this.bulletTouchesCircle(bullet, this.player.x, this.player.y, hitRadius)) {
+        const damage = bullet.damage;
+        bullet.destroy();
+        this.enemyBullets.splice(i, 1);
+        this.damagePlayer(damage, nowMs);
+
+        // handlePlayerDeath() already cleared every remaining enemy bullet.
+        if (!gameState.alive) return;
+        continue;
+      }
+
+      // Enemy fire also hurts factories that it hits.
+      for (const factory of this.factories) {
+        const factoryHitRadius = factory.collisionRadius + bullet.radius;
+        if (!this.bulletTouchesCircle(bullet, factory.x, factory.y, factoryHitRadius)) continue;
+
+        const damage = bullet.damage;
+        const hitX = bullet.x;
+        const hitY = bullet.y;
+        bullet.destroy();
+        this.enemyBullets.splice(i, 1);
+        this.damageFactory(factory, damage, hitX, hitY, nowMs);
+        break;
+      }
+
+      // Enemy fire can also hit friendly tanks and planes.
+      for (const unit of this.supportUnits) {
+        const unitHitRadius = unit.collisionRadius + bullet.radius;
+        if (!this.bulletTouchesCircle(bullet, unit.x, unit.y, unitHitRadius)) continue;
+
+        const damage = bullet.damage;
+        const hitX = bullet.x;
+        const hitY = bullet.y;
+        bullet.destroy();
+        this.enemyBullets.splice(i, 1);
+        this.damageSupportUnit(unit, damage, hitX, hitY, nowMs);
+        break;
+      }
+    }
+  }
+
+  private damagePlayer(amount: number, nowMs: number, source: 'bullet' | 'storm' = 'bullet'): void {
+    if (!gameState.alive) return;
+
+    const fromStorm = source === 'storm';
+    const shieldBefore = gameState.shield;
+    gameState.damage(amount, nowMs);
+    const absorbed = shieldBefore - gameState.shield;
+
+    this.player.flashHit(nowMs);
+    this.cameras.main.shake(fromStorm ? 60 : 100, fromStorm ? 0.0025 : 0.0045);
+    this.spawnSpark(
+      this.player.x,
+      this.player.y,
+      absorbed > 0 ? PALETTE.shieldBright : fromStorm ? PALETTE.stormBright : PALETTE.cyanBright,
+    );
+    if (absorbed > 0) {
+      this.spawnRing(this.player.x, this.player.y, PALETTE.shield, 0.7);
+    }
+
+    if (!gameState.alive) {
+      this.handlePlayerDeath();
+    }
+  }
+
+  private handlePlayerDeath(): void {
+    this.deathAtMs = this.time.now;
+
+    const x = this.player.x;
+    const y = this.player.y;
+
+    this.player.setVisible(false);
+    this.player.setActive(false);
+    this.reticle.setVisible(false);
+    this.buildCue.setVisible(false);
+    for (const factory of this.factories) factory.setPrompt(null);
+
+    this.clearBullets(this.playerBullets);
+    this.clearBullets(this.enemyBullets);
+
+    this.spawnExplosion(x, y, PALETTE.cyan, true, PALETTE.orange);
+    this.cameras.main.shake(420, 0.012);
+    this.cameras.main.stopFollow();
+
+    this.commandActive = false;
+    this.commandClicked = false;
+    this.setSelectedUnit(null);
+
+    this.input.setDefaultCursor('pointer');
+    gameState.endRun();
+  }
+
+  /** End the round as a win: the ship outlasted the ion storm. */
+  private handleRoundSurvived(): void {
+    if (gameState.phase !== 'playing') return;
+
+    this.deathAtMs = this.time.now;
+    this.reticle.setVisible(false);
+    this.buildCue.setVisible(false);
+    for (const factory of this.factories) factory.setPrompt(null);
+    this.clearBullets(this.playerBullets);
+    this.clearBullets(this.enemyBullets);
+
+    this.commandActive = false;
+    this.commandClicked = false;
+    this.setSelectedUnit(null);
+
+    this.input.setDefaultCursor('pointer');
+    this.spawnRing(this.player.x, this.player.y, PALETTE.cyan, 2.2);
+    gameState.finishRoundSurvived();
+  }
+
+  private clearBullets(list: Bullet[]): void {
+    for (const bullet of list) bullet.destroy();
+    list.length = 0;
+  }
+
+  /**
+   * Swept circle check: test the whole line a bullet crossed this frame, not
+   * only its end point. Fast bullets cannot tunnel through a target on a slow frame.
+   */
+  private bulletTouchesCircle(bullet: Bullet, centerX: number, centerY: number, radius: number): boolean {
+    const segmentX = bullet.x - bullet.previousX;
+    const segmentY = bullet.y - bullet.previousY;
+    const segmentLengthSq = segmentX * segmentX + segmentY * segmentY;
+
+    let t = 0;
+    if (segmentLengthSq > 0) {
+      t = ((centerX - bullet.previousX) * segmentX + (centerY - bullet.previousY) * segmentY) / segmentLengthSq;
+      t = Phaser.Math.Clamp(t, 0, 1);
+    }
+
+    const closestX = bullet.previousX + segmentX * t;
+    const closestY = bullet.previousY + segmentY * t;
+    const dx = centerX - closestX;
+    const dy = centerY - closestY;
+
+    return dx * dx + dy * dy <= radius * radius;
+  }
+
+  // -------------------------------------------------------------------------
+  // Enemies
+  // -------------------------------------------------------------------------
+
+  private updateEnemies(nowMs: number, dtSec: number): void {
+    for (const enemy of this.enemies) {
+      enemy.update(dtSec, nowMs, this.pickEnemyTarget(enemy));
+      if (this.tutorialActive && enemy === this.tutorialBot) {
+        this.constrainToSandbox(enemy, ENEMY_CONFIG.radius + 14);
+      }
+    }
+  }
+
+  /** Enemies go for the closest target: the player or a living factory. */
+  private pickEnemyTarget(enemy: Enemy): { x: number; y: number; alive: boolean } {
+    if (!gameState.alive) {
+      return { x: this.player.x, y: this.player.y, alive: false };
+    }
+
+    // The tutorial bot always trains its guns on the player, not on buildings.
+    if (this.tutorialActive && enemy === this.tutorialBot) {
+      return { x: this.player.x, y: this.player.y, alive: true };
+    }
+
+    let targetX = this.player.x;
+    let targetY = this.player.y;
+    let bestDistanceSq = Phaser.Math.Distance.Squared(enemy.x, enemy.y, targetX, targetY);
+
+    for (const factory of this.factories) {
+      const distanceSq = Phaser.Math.Distance.Squared(enemy.x, enemy.y, factory.x, factory.y);
+      if (distanceSq < bestDistanceSq) {
+        bestDistanceSq = distanceSq;
+        targetX = factory.x;
+        targetY = factory.y;
+      }
+    }
+
+    return { x: targetX, y: targetY, alive: true };
+  }
+
+  private spawnEnemy(): void {
+    const point = this.findEnemySpawnPoint();
+    if (!point) return;
+
+    const bountyXp = ENEMY_CONFIG.bountyBaseXp + ENEMY_CONFIG.bountyPerLevelXp * Math.max(0, gameState.level - 1);
+    const enemy = new Enemy(
+      this,
+      point.x,
+      point.y,
+      {
+        onFire: (x, y, angle) => this.spawnBullet(this.enemyBullets, x, y, angle, false),
+      },
+      bountyXp,
+    );
+
+    this.enemies.push(enemy);
+    this.spawnRing(point.x, point.y, PALETTE.orange, 0.65);
+  }
+
+  private findEnemySpawnPoint(): { x: number; y: number } | null {
+    const margin = ENEMY_CONFIG.spawnMargin;
+
+    // Zones sit close to the center on the full map. As the storm shrinks, the
+    // zone ring and zone size shrink with it, so fights stay inside the safe ring.
+    const baseRing = WORLD.radius * ENEMY_CONFIG.spawnZoneRing;
+    const zoneRing = Math.min(baseRing, Math.max(1, this.stormRadius * 0.62));
+    const zoneRadius = Math.min(ENEMY_CONFIG.spawnZoneRadius, this.stormRadius * 0.35);
+    const playerClearance = Math.min(ENEMY_CONFIG.spawnZonePlayerClearance, Math.max(60, zoneRing * 0.45));
+    const minPlayerDistance = Math.min(
+      ENEMY_CONFIG.spawnMinDistanceFromPlayer,
+      Math.max(120, this.stormRadius * 0.5),
+    );
+    const minEnemyDistance = Math.min(
+      ENEMY_CONFIG.spawnMinDistanceFromEnemy,
+      Math.max(80, this.stormRadius * 0.4),
+    );
+
+    const isClear = (x: number, y: number): boolean => {
+      if (!isInsideArena(x, y, margin)) return false;
+      if (Phaser.Math.Distance.Between(x, y, this.player.x, this.player.y) < minPlayerDistance) {
+        return false;
+      }
+      for (const other of this.enemies) {
+        if (Phaser.Math.Distance.Between(x, y, other.x, other.y) < minEnemyDistance) return false;
+      }
+      return true;
+    };
+
+    // Skip zones that still hold an enemy, or that the player is standing in.
+    const exclusionRadius = Math.min(ENEMY_CONFIG.spawnZoneExclusionRadius, Math.max(70, zoneRing * 0.9));
+    const zones = getEnemySpawnZones(zoneRing).filter((zone) => {
+      if (Phaser.Math.Distance.Between(zone.x, zone.y, this.player.x, this.player.y) < playerClearance) {
+        return false;
+      }
+      return !this.enemies.some(
+        (other) =>
+          Phaser.Math.Distance.Between(zone.x, zone.y, other.x, other.y) < exclusionRadius,
+      );
+    });
+    Phaser.Utils.Array.Shuffle(zones);
+
+    for (const zone of zones) {
+      for (let attempt = 0; attempt < 24; attempt += 1) {
+        const angle = Math.random() * TAU;
+        const distance = Math.sqrt(Math.random()) * zoneRadius;
+        const x = Math.round(zone.x + Math.cos(angle) * distance);
+        const y = Math.round(zone.y + Math.sin(angle) * distance);
+        if (isClear(x, y)) return { x, y };
+      }
+    }
+
+    // Fallback: a ring around the player that follows the safe ring size.
+    const fallbackMax = Math.max(
+      minPlayerDistance + 120,
+      Math.min(ENEMY_CONFIG.spawnMaxDistanceFromPlayer, this.stormRadius * 1.1),
+    );
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const angle = Math.random() * TAU;
+      const distance = Phaser.Math.Between(Math.round(minPlayerDistance), Math.round(fallbackMax));
+      const x = Math.round(this.player.x + Math.cos(angle) * distance);
+      const y = Math.round(this.player.y + Math.sin(angle) * distance);
+      if (isClear(x, y)) return { x, y };
+    }
+
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Med-kit pickups
+  // -------------------------------------------------------------------------
+
+  private createPickups(): void {
+    PICKUP_CONFIG.positions.forEach((position, index) => {
+      const image = this.add.image(position.x, position.y, TEXTURES.pickupHealth).setDepth(8);
+
+      // Gentle bobbing animation. Collision uses the fixed position below.
+      this.tweens.add({
+        targets: image,
+        y: position.y - 5,
+        duration: 1100 + (index % 3) * 150,
+        yoyo: true,
+        repeat: -1,
+        ease: 'Sine.easeInOut',
+        delay: index * 120,
+      });
+
+      this.pickups.push({
+        image,
+        x: position.x,
+        y: position.y,
+        active: true,
+        respawnAtMs: 0,
+      });
+    });
+  }
+
+  private updatePickups(nowMs: number): void {
+    if (!gameState.alive) return;
+
+    for (const pickup of this.pickups) {
+      if (!pickup.active) {
+        if (nowMs >= pickup.respawnAtMs) {
+          pickup.active = true;
+          pickup.image.setVisible(true).setScale(0.25);
+          this.tweens.add({
+            targets: pickup.image,
+            scale: 1,
+            duration: 260,
+            ease: 'Back.easeOut',
+          });
+        }
+        continue;
+      }
+
+      // Do not waste a med-kit when the hull is already full.
+      if (gameState.health >= gameState.maxHealth) continue;
+
+      const dx = this.player.x - pickup.x;
+      const dy = this.player.y - pickup.y;
+      const collectRadius = PLAYER_CONFIG.radius + PICKUP_CONFIG.radius;
+
+      if (dx * dx + dy * dy <= collectRadius * collectRadius) {
+        pickup.active = false;
+        pickup.respawnAtMs = nowMs + PICKUP_CONFIG.respawnMs;
+        pickup.image.setVisible(false);
+
+        gameState.heal(PICKUP_CONFIG.healAmount);
+        this.spawnRing(pickup.x, pickup.y, PALETTE.green, 0.8);
+        this.spawnFloatingText(pickup.x, pickup.y - 24, `+${PICKUP_CONFIG.healAmount} HULL`, PALETTE.green);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Factories
+  // -------------------------------------------------------------------------
+
+  private updateFactories(nowMs: number, dtSec: number): void {
+    const nearest = this.findNearestFactory(FACTORY_CONFIG.upgradeRadius);
+
+    let prompt: FactoryPrompt | null = null;
+    if (nearest) {
+      if (nearest.level >= FACTORY_CONFIG.maxLevel) {
+        prompt = { text: 'REACTOR MAX LEVEL', color: PALETTE.amber };
+      } else if (nearest.level >= gameState.level) {
+        prompt = { text: `NEED PLAYER LEVEL ${nearest.level + 1}`, color: PALETTE.muted };
+      } else {
+        prompt = {
+          text: `E  UPGRADE  \u2192  ${formatXpRate(Factory.xpPerSecForLevel(nearest.level + 1))} XP/s`,
+          color: PALETTE.cyanBright,
+        };
+      }
+    }
+
+    for (const factory of this.factories) {
+      factory.update(dtSec, nowMs);
+      factory.setPrompt(factory === nearest ? prompt : null);
+
+      // Turn saved time into EXP orbs, one batch per production interval.
+      factory.productionMs += dtSec * 1000;
+      while (factory.productionMs >= FACTORY_CONFIG.productionIntervalMs) {
+        factory.productionMs -= FACTORY_CONFIG.productionIntervalMs;
+        this.spawnFactoryXpOrb(factory);
+      }
+    }
+
+    // Keep the on-copter cue and the HUD in step with the copter position.
+    const buildCheck = this.getBuildCheck();
+    this.updateBuildCue(buildCheck.status);
+    this.publishFactoryState(buildCheck.status);
+  }
+
+  /** One shared check for "can a factory be built under the copter now?". */
+  private getBuildCheck(): { status: FactoryBuildStatus; x: number; y: number } {
+    const spot = clampToArena(this.player.x, this.player.y, FACTORY_CONFIG.worldMargin);
+    const x = spot.x;
+    const y = spot.y;
+
+    if (this.factories.length >= FACTORY_CONFIG.maxCount) {
+      return { status: 'maxed', x, y };
+    }
+
+    for (const factory of this.factories) {
+      if (Phaser.Math.Distance.Between(x, y, factory.x, factory.y) < FACTORY_CONFIG.minDistanceBetweenFactories) {
+        return { status: 'too-close', x, y };
+      }
+    }
+
+    return { status: 'ready', x, y };
+  }
+
+  private updateBuildCue(status: FactoryBuildStatus): void {
+    let text = 'F  BUILD READY';
+    let color: number = PALETTE.xp;
+
+    if (status === 'too-close') {
+      text = 'F  TOO CLOSE';
+      color = PALETTE.amber;
+    } else if (status === 'maxed') {
+      text = `F  MAX ${FACTORY_CONFIG.maxCount} REACTORS`;
+      color = PALETTE.muted;
+    }
+
+    this.buildCue.setPosition(this.player.x, this.player.y + 62).setText(text).setColor(cssColor(color));
+  }
+
+  private findNearestFactory(maxDistance: number): Factory | null {
+    let nearest: Factory | null = null;
+    let bestDistanceSq = maxDistance * maxDistance;
+
+    for (const factory of this.factories) {
+      const dx = this.player.x - factory.x;
+      const dy = this.player.y - factory.y;
+      const distanceSq = dx * dx + dy * dy;
+      if (distanceSq <= bestDistanceSq) {
+        bestDistanceSq = distanceSq;
+        nearest = factory;
+      }
+    }
+
+    return nearest;
+  }
+
+  /** Press F: build a reactor under the ship when the shared check allows it. */
+  private tryBuildFactory(): void {
+    const check = this.getBuildCheck();
+
+    if (check.status === 'maxed') {
+      this.spawnFloatingText(
+        this.player.x,
+        this.player.y - 34,
+        `MAX ${FACTORY_CONFIG.maxCount} REACTORS`,
+        PALETTE.cyanBright,
+        '15px',
+      );
+      return;
+    }
+
+    if (check.status === 'too-close') {
+      this.spawnFloatingText(this.player.x, this.player.y - 34, 'TOO CLOSE TO A REACTOR', PALETTE.cyanBright, '15px');
+      return;
+    }
+
+    const factory = new Factory(this, check.x, check.y);
+    this.factories.push(factory);
+    this.spawnRing(check.x, check.y, PALETTE.xp, 1.5);
+    this.spawnRing(check.x, check.y, PALETTE.cyan, 1.1);
+    this.spawnFloatingText(check.x, check.y - 60, 'REACTOR BUILT', PALETTE.xp, '16px');
+    this.publishFactoryState();
+  }
+
+  /** Press E: upgrade the nearest reactor in reach. */
+  private tryUpgradeFactory(): void {
+    const factory = this.findNearestFactory(FACTORY_CONFIG.upgradeRadius);
+
+    if (!factory) {
+      const message = this.factories.length === 0 ? 'PRESS F TO BUILD A REACTOR' : 'FLY CLOSER TO A REACTOR';
+      this.spawnFloatingText(this.player.x, this.player.y - 34, message, PALETTE.cyanBright, '15px');
+      return;
+    }
+
+    if (factory.level >= FACTORY_CONFIG.maxLevel) {
+      this.spawnFloatingText(factory.x, factory.y - 60, 'REACTOR IS MAX LEVEL', PALETTE.amber, '15px');
+      return;
+    }
+
+    if (factory.level >= gameState.level) {
+      this.spawnFloatingText(
+        factory.x,
+        factory.y - 60,
+        `NEED PLAYER LEVEL ${factory.level + 1}`,
+        PALETTE.amber,
+        '15px',
+      );
+      return;
+    }
+
+    factory.setLevel(factory.level + 1);
+    this.spawnRing(factory.x, factory.y, PALETTE.xp, 1.8);
+    this.spawnFloatingText(
+      factory.x,
+      factory.y - 124,
+      `REACTOR LV ${factory.level}  \u2022  ${formatXpRate(factory.xpPerSec)} XP/s`,
+      PALETTE.xp,
+      '16px',
+    );
+    this.publishFactoryState();
+  }
+
+  /** Release one EXP orb that flies to the copter from any distance. */
+  private spawnFactoryXpOrb(factory: Factory): void {
+    this.addXpOrb(factory.x, factory.y - 10, factory.orbValue, { homing: true, scale: 0.85 });
+    this.spawnRing(factory.x, factory.y, PALETTE.xp, 0.85);
+  }
+
+  private damageFactory(factory: Factory, damage: number, hitX: number, hitY: number, nowMs: number): void {
+    this.spawnSpark(hitX, hitY, PALETTE.orange);
+    if (factory.takeDamage(damage, nowMs)) {
+      this.destroyFactory(factory);
+    }
+  }
+
+  private destroyFactory(factory: Factory): void {
+    const index = this.factories.indexOf(factory);
+    if (index === -1) return;
+
+    this.factories.splice(index, 1);
+
+    const x = factory.x;
+    const y = factory.y;
+    factory.destroy();
+
+    this.spawnExplosion(x, y, PALETTE.orange, true, PALETTE.xp);
+    this.spawnFloatingText(x, y - 30, 'REACTOR LOST', PALETTE.red, '18px');
+    this.cameras.main.shake(140, 0.004);
+    this.publishFactoryState();
+  }
+
+  /** Copy the factory count, total output and build check into gameState for the HUD. */
+  private publishFactoryState(buildStatus?: FactoryBuildStatus): void {
+    let totalXpPerSec = 0;
+    for (const factory of this.factories) totalXpPerSec += factory.xpPerSec;
+    gameState.syncFactories(this.factories.length, totalXpPerSec, buildStatus ?? this.getBuildCheck().status);
+  }
+
+  // -------------------------------------------------------------------------
+  // Support units (tanks and planes)
+  // -------------------------------------------------------------------------
+
+  private updateSupportUnits(
+    nowMs: number,
+    dtSec: number,
+  ): void {
+    if (!gameState.alive) return;
+
+    const seconds = nowMs / 1000;
+    const tankFormation = seconds * 0.18;
+    const planeFormation = Math.PI - seconds * 0.55;
+
+    for (const unit of this.supportUnits) {
+      unit.update(
+        dtSec,
+        nowMs,
+        this.player.x,
+        this.player.y,
+        this.enemies,
+        unit.kind === 'tank' ? tankFormation : planeFormation,
+      );
+      if (this.tutorialActive) this.constrainToSandbox(unit, unit.collisionRadius + 6);
+    }
+
+    if (this.selectedUnit) {
+      gameState.syncSelectedUnit(this.selectedUnit.kind, this.selectedUnit.level);
+    }
+    this.publishSupportState();
+  }
+
+  private countSupport(kind: SupportKind): number {
+    let count = 0;
+    for (const unit of this.supportUnits) {
+      if (unit.kind === kind) count += 1;
+    }
+    return count;
+  }
+
+  private getSupportStatus(kind: SupportKind, count = this.countSupport(kind)): SupportStatus {
+    const spec = SUPPORT_CONFIG[kind];
+    if (count >= spec.maxCount) return 'maxed';
+    if (gameState.credits < spec.cost) return 'need-credits';
+    return 'ready';
+  }
+
+  /** First unused formation slot for this unit kind. */
+  private nextSupportSlot(kind: SupportKind): number {
+    const used = new Set<number>();
+    for (const unit of this.supportUnits) {
+      if (unit.kind === kind) used.add(unit.slotIndex);
+    }
+    for (let slot = 0; slot < SUPPORT_CONFIG[kind].maxCount; slot += 1) {
+      if (!used.has(slot)) return slot;
+    }
+    return 0;
+  }
+
+  /** Press Q or R: spend credits on a mini ship or a fighter when allowed. */
+  private tryBuySupport(kind: SupportKind): void {
+    const spec = SUPPORT_CONFIG[kind];
+    const count = this.countSupport(kind);
+    const status = this.getSupportStatus(kind, count);
+    const noun = kind === 'tank' ? 'MINI SHIP' : 'FIGHTER';
+
+    if (status === 'maxed') {
+      this.spawnFloatingText(
+        this.player.x,
+        this.player.y - 38,
+        `MAX ${spec.maxCount} ${noun}S`,
+        PALETTE.amber,
+        '15px',
+      );
+      return;
+    }
+
+    if (status === 'need-credits') {
+      const missing = Math.max(0, spec.cost - Math.floor(gameState.credits));
+      this.spawnFloatingText(
+        this.player.x,
+        this.player.y - 38,
+        `NEED ${missing} MORE CREDITS`,
+        PALETTE.cyanBright,
+        '15px',
+      );
+      return;
+    }
+
+    if (!gameState.spendCredits(spec.cost)) return;
+
+    const slot = this.nextSupportSlot(kind);
+    const spawnAngle = -Math.PI / 2 + (slot * TAU) / spec.maxCount;
+    const spot = clampToArena(
+      this.player.x + Math.cos(spawnAngle) * 70,
+      this.player.y + Math.sin(spawnAngle) * 70,
+      spec.worldMargin + 12,
+    );
+
+    const unit = new SupportUnit(this, spot.x, spot.y, kind, slot, {
+      onFire: (x, y, angle, firedKind, damage) =>
+        this.spawnSupportBullet(x, y, angle, firedKind, damage),
+    });
+    unit.rotation = spawnAngle;
+    this.supportUnits.push(unit);
+
+    this.spawnRing(spot.x, spot.y, PALETTE.amber, 1.5);
+    this.spawnRing(spot.x, spot.y, PALETTE.cyan, 1.1);
+    this.spawnFloatingText(spot.x, spot.y - 34, `${noun} DEPLOYED  -${spec.cost} CR`, PALETTE.amber, '16px');
+    this.publishSupportState();
+  }
+
+  private spawnSupportBullet(x: number, y: number, angle: number, kind: SupportKind, damage: number): void {
+    const spec = SUPPORT_CONFIG[kind];
+    this.playerBullets.push(
+      new Bullet(this, x, y, angle, {
+        texture: TEXTURES.bulletPlayer,
+        speed: spec.bulletSpeed,
+        damage,
+        radius: spec.bulletRadius,
+        lifeMs: spec.bulletLifeMs,
+        fromPlayer: true,
+        tint: kind === 'tank' ? PALETTE.amber : PALETTE.cyanBright,
+      }),
+    );
+  }
+
+  private damageSupportUnit(
+    unit: SupportUnit,
+    damage: number,
+    hitX: number,
+    hitY: number,
+    nowMs: number,
+  ): void {
+    this.spawnSpark(hitX, hitY, PALETTE.amber);
+    if (unit.takeDamage(damage, nowMs)) {
+      this.destroySupportUnit(unit);
+    }
+  }
+
+  private destroySupportUnit(unit: SupportUnit): void {
+    const index = this.supportUnits.indexOf(unit);
+    if (index === -1) return;
+
+    if (this.selectedUnit === unit) this.setSelectedUnit(null);
+    this.supportUnits.splice(index, 1);
+
+    const x = unit.x;
+    const y = unit.y;
+    const label = unit.kind === 'tank' ? 'MINI SHIP LOST' : 'FIGHTER LOST';
+    unit.destroy();
+
+    this.spawnExplosion(x, y, PALETTE.orange, true, PALETTE.cyan);
+    this.spawnFloatingText(x, y - 30, label, PALETTE.red, '17px');
+    this.cameras.main.shake(120, 0.0035);
+    this.publishSupportState();
+  }
+
+  /** Copy unit counts and buy status into gameState, and alert when a plane is affordable. */
+  private publishSupportState(): void {
+    const tankCount = this.countSupport('tank');
+    const planeCount = this.countSupport('plane');
+    const tankStatus = this.getSupportStatus('tank', tankCount);
+    const planeStatus = this.getSupportStatus('plane', planeCount);
+
+    const planeReadyNow = planeStatus === 'ready' && gameState.alive;
+    if (planeReadyNow && !this.planeReadyAnnounced) {
+      this.spawnRing(this.player.x, this.player.y, PALETTE.amber, 1.8);
+      this.spawnFloatingText(this.player.x, this.player.y - 58, 'FIGHTER READY - PRESS R', PALETTE.amber, '17px');
+    }
+    this.planeReadyAnnounced = planeReadyNow;
+
+    gameState.syncSupport(tankCount, planeCount, tankStatus, planeStatus);
+  }
+
+  // -------------------------------------------------------------------------
+  // EXP orbs
+  // -------------------------------------------------------------------------
+
+  /** Spawn one EXP orb at a fresh random point near the player. */
+  private spawnWorldXpOrb(): boolean {
+    const point = this.findXpOrbSpawnPoint();
+    if (!point) return false;
+
+    const large = Math.random() < EXP_CONFIG.largeOrbChance;
+    this.addXpOrb(point.x, point.y, large ? EXP_CONFIG.largeOrbValue : EXP_CONFIG.orbValue, {
+      scale: large ? EXP_CONFIG.largeOrbScale : 1,
+      fromWorld: true,
+    });
+    return true;
+  }
+
+  private findXpOrbSpawnPoint(): { x: number; y: number } | null {
+    const margin = EXP_CONFIG.spawnMargin;
+
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      let x: number;
+      let y: number;
+
+      if (attempt < 60) {
+        // Most orbs appear in a ring around the player, so they are easy to find.
+        const angle = Math.random() * Math.PI * 2;
+        const distance = Phaser.Math.FloatBetween(
+          EXP_CONFIG.spawnMinDistanceFromPlayer,
+          EXP_CONFIG.spawnMaxDistanceFromPlayer,
+        );
+        x = Math.round(this.player.x + Math.cos(angle) * distance);
+        y = Math.round(this.player.y + Math.sin(angle) * distance);
+
+        if (!isInsideArena(x, y, margin)) {
+          continue;
+        }
+      } else {
+        // Fallback: any open point on the round map, still safely away from the player.
+        const angle = Math.random() * TAU;
+        const distance = Math.sqrt(Math.random()) * (WORLD.radius - margin);
+        x = Math.round(WORLD.centerX + Math.cos(angle) * distance);
+        y = Math.round(WORLD.centerY + Math.sin(angle) * distance);
+
+        if (
+          Phaser.Math.Distance.Between(x, y, this.player.x, this.player.y) <
+          EXP_CONFIG.spawnMinDistanceFromPlayer
+        ) {
+          continue;
+        }
+      }
+
+      let tooClose = false;
+      for (const orb of this.xpOrbs) {
+        if (Phaser.Math.Distance.Between(x, y, orb.x, orb.y) < EXP_CONFIG.minDistanceBetweenOrbs) {
+          tooClose = true;
+          break;
+        }
+      }
+
+      if (!tooClose) return { x, y };
+    }
+
+    return null;
+  }
+
+  private addXpOrb(
+    x: number,
+    y: number,
+    value: number,
+    options: { scale?: number; fromWorld?: boolean; homing?: boolean; vx?: number; vy?: number } = {},
+  ): void {
+    const spot = clampToArena(x, y, EXP_CONFIG.orbMargin);
+    const orbX = spot.x;
