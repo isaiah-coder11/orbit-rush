@@ -1,0 +1,936 @@
+    const orbY = spot.y;
+    const baseScale = options.scale ?? 1;
+    const fromWorld = options.fromWorld === true;
+    const homing = options.homing === true;
+
+    const image = this.add
+      .image(orbX, orbY, TEXTURES.pickupXp)
+      .setDepth(9)
+      .setScale(baseScale);
+
+    this.xpOrbs.push({
+      image,
+      x: orbX,
+      y: orbY,
+      value,
+      vx: options.vx ?? 0,
+      vy: options.vy ?? 0,
+      fromWorld,
+      homing,
+      magnet: homing,
+      phase: Math.random() * Math.PI * 2,
+      baseScale,
+    });
+
+    if (fromWorld) this.worldOrbCount += 1;
+  }
+
+  /** Drop orbs that add up to the enemy's shown bounty, scattered around it. */
+  private dropBountyOrbs(x: number, y: number, bounty: number): void {
+    const total = Math.max(5, Math.round(bounty / 5) * 5);
+    const units = total / 5;
+    const count = Phaser.Math.Clamp(Math.ceil(total / 15), 3, 8);
+    const baseUnits = Math.floor(units / count);
+    const extraUnits = units % count;
+    const startAngle = Math.random() * Math.PI * 2;
+
+    for (let i = 0; i < count; i += 1) {
+      const value = (baseUnits + (i < extraUnits ? 1 : 0)) * 5;
+      const angle = startAngle + (i / count) * TAU + Phaser.Math.FloatBetween(-0.3, 0.3);
+      const speed = Phaser.Math.FloatBetween(EXP_CONFIG.dropScatterMinSpeed, EXP_CONFIG.dropScatterMaxSpeed);
+      this.addXpOrb(x, y, value, {
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        scale: value >= 25 ? EXP_CONFIG.largeOrbScale : value >= 20 ? 1.15 : 1,
+      });
+    }
+  }
+
+  private updateXpOrbs(nowMs: number, dtSec: number): void {
+    if (!gameState.alive) return;
+
+    // Keep the arena stocked with fresh orbs as old ones are collected.
+    if (!this.tutorialActive && this.worldOrbCount < EXP_CONFIG.maxWorldOrbs && nowMs >= this.nextOrbSpawnAtMs) {
+      this.spawnWorldXpOrb();
+      this.nextOrbSpawnAtMs = nowMs + EXP_CONFIG.spawnIntervalMs;
+    }
+
+    const collectRadius = PLAYER_CONFIG.radius + EXP_CONFIG.orbRadius;
+    const margin = EXP_CONFIG.orbMargin;
+
+    for (let i = this.xpOrbs.length - 1; i >= 0; i -= 1) {
+      const orb = this.xpOrbs[i];
+
+      const dx = this.player.x - orb.x;
+      const dy = this.player.y - orb.y;
+      const distance = Math.hypot(dx, dy);
+
+      // Factory orbs fly to the copter from any distance. Other orbs move
+      // toward it only after they enter the magnet radius.
+      if (!orb.homing && !orb.magnet && distance <= EXP_CONFIG.magnetRadius) {
+        orb.magnet = true;
+      }
+
+      if (orb.homing && distance > 0) {
+        const step = Math.min(FACTORY_CONFIG.orbSpeed * dtSec, distance);
+        orb.x += (dx / distance) * step;
+        orb.y += (dy / distance) * step;
+      } else if (!orb.homing && orb.magnet && distance > 0) {
+        const step = Math.min(EXP_CONFIG.magnetSpeed * dtSec, distance);
+        orb.x += (dx / distance) * step;
+        orb.y += (dy / distance) * step;
+      } else if (!orb.homing && (orb.vx !== 0 || orb.vy !== 0)) {
+        // Dropped orbs scatter outward, then slow to a stop.
+        orb.x += orb.vx * dtSec;
+        orb.y += orb.vy * dtSec;
+        const damping = Math.exp(-EXP_CONFIG.dropDrag * dtSec);
+        orb.vx *= damping;
+        orb.vy *= damping;
+        if (Math.hypot(orb.vx, orb.vy) < 4) {
+          orb.vx = 0;
+          orb.vy = 0;
+        }
+
+        const stopped = clampToArena(orb.x, orb.y, margin);
+        if (stopped.x !== orb.x || stopped.y !== orb.y) {
+          orb.x = stopped.x;
+          orb.y = stopped.y;
+          orb.vx = 0;
+          orb.vy = 0;
+        }
+      }
+
+      // Collect the orb once it reaches the copter.
+      const collectDx = this.player.x - orb.x;
+      const collectDy = this.player.y - orb.y;
+      if (collectDx * collectDx + collectDy * collectDy <= collectRadius * collectRadius) {
+        this.collectXpOrb(i);
+        continue;
+      }
+
+      // Gentle bob and spin. Collision keeps using orb.x / orb.y above.
+      orb.phase += dtSec * 3.2;
+      orb.image.setPosition(orb.x, orb.y + Math.sin(orb.phase) * 3);
+      orb.image.rotation += dtSec * 1.3;
+      orb.image.setScale(orb.baseScale * (1 + Math.sin(orb.phase * 1.7) * 0.06));
+    }
+  }
+
+  private collectXpOrb(index: number): void {
+    const orb = this.xpOrbs[index];
+    this.xpOrbs.splice(index, 1);
+    if (orb.fromWorld) this.worldOrbCount = Math.max(0, this.worldOrbCount - 1);
+    orb.image.destroy();
+
+    const levelsGained = gameState.addXp(orb.value);
+    this.spawnSpark(orb.x, orb.y, PALETTE.xp);
+    this.spawnFloatingText(orb.x, orb.y - 20, `+${orb.value} XP`, PALETTE.xp, '15px');
+
+    if (levelsGained > 0) {
+      this.handleLevelUp();
+    }
+  }
+
+  private handleLevelUp(): void {
+    const x = this.player.x;
+    const y = this.player.y;
+
+    this.spawnRing(x, y, PALETTE.xp, 2.2);
+    this.spawnRing(x, y, PALETTE.amber, 3.0);
+    this.spawnFloatingText(x, y - 48, `LEVEL ${gameState.level}!`, PALETTE.amber, '28px');
+  }
+
+  // -------------------------------------------------------------------------
+  // Storm
+  // -------------------------------------------------------------------------
+
+  /** Advance the storm, hurt the player when outside the safe ring, and redraw it. */
+  private updateStorm(nowMs: number, dtSec: number): void {
+    if (!gameState.alive) return;
+
+    this.stormElapsedMs += dtSec * 1000;
+    const shrinkT = Phaser.Math.Clamp(
+      (this.stormElapsedMs - STORM_CONFIG.graceMs) / STORM_CONFIG.closeDurationMs,
+      0,
+      1,
+    );
+    this.stormRadius = Phaser.Math.Linear(WORLD.radius, STORM_CONFIG.minRadius, shrinkT);
+
+    // The round ends when the ion storm reaches its final ring.
+    if (shrinkT >= 1) {
+      this.renderStorm(nowMs);
+      gameState.syncStorm('final', 0, false, 0);
+      this.handleRoundSurvived();
+      return;
+    }
+
+    let phase: StormPhase;
+    let secondsLeft: number;
+    if (this.stormElapsedMs < STORM_CONFIG.graceMs) {
+      phase = 'waiting';
+      secondsLeft = Math.ceil((STORM_CONFIG.graceMs - this.stormElapsedMs) / 1000);
+    } else if (shrinkT < 1) {
+      phase = 'closing';
+      const totalMs = STORM_CONFIG.graceMs + STORM_CONFIG.closeDurationMs;
+      secondsLeft = Math.ceil((totalMs - this.stormElapsedMs) / 1000);
+    } else {
+      phase = 'final';
+      secondsLeft = 0;
+    }
+
+    const inStorm = distanceFromArenaCenter(this.player.x, this.player.y) > this.stormRadius;
+    let dps = 0;
+
+    if (inStorm) {
+      this.stormExposureMs += dtSec * 1000;
+      this.stormDamageAccMs += dtSec * 1000;
+
+      // Each tick deals the current damage rate for the tick length. The rate
+      // is baseDps * growthPerSec^(seconds in storm), so it grows exponentially.
+      while (this.stormDamageAccMs >= STORM_CONFIG.damageTickMs && gameState.alive) {
+        this.stormDamageAccMs -= STORM_CONFIG.damageTickMs;
+        const tickSec = STORM_CONFIG.damageTickMs / 1000;
+        const exposureSec = this.stormExposureMs / 1000;
+        const tickDps = STORM_CONFIG.baseDps * Math.pow(STORM_CONFIG.growthPerSec, exposureSec);
+        this.damagePlayer(tickDps * tickSec, nowMs, 'storm');
+      }
+
+      if (gameState.alive) {
+        dps = STORM_CONFIG.baseDps * Math.pow(STORM_CONFIG.growthPerSec, this.stormExposureMs / 1000);
+      }
+    } else {
+      // Leaving the storm resets the ramp for the next time the player enters.
+      this.stormExposureMs = 0;
+      this.stormDamageAccMs = 0;
+    }
+
+    this.renderStorm(nowMs);
+    gameState.syncStorm(phase, secondsLeft, inStorm && gameState.alive, Math.round(dps * 10) / 10);
+  }
+
+  /** Draw the purple storm mass, cloud puffs and glowing edge outside the safe ring. */
+  private renderStorm(nowMs: number): void {
+    const g = this.stormGfx;
+    const cx = WORLD.centerX;
+    const cy = WORLD.centerY;
+    const radius = this.stormRadius;
+    const seconds = nowMs / 1000;
+    const segments = 72;
+    const outer = radius + 3600;
+
+    g.clear();
+
+    // Dark storm mass fills everything outside the safe circle.
+    g.fillStyle(PALETTE.stormDeep, 0.62);
+    for (let i = 0; i < segments; i += 1) {
+      const a0 = (i / segments) * TAU;
+      const a1 = ((i + 1) / segments) * TAU;
+      g.fillPoints(
+        [
+          { x: cx + Math.cos(a0) * radius, y: cy + Math.sin(a0) * radius },
+          { x: cx + Math.cos(a1) * radius, y: cy + Math.sin(a1) * radius },
+          { x: cx + Math.cos(a1) * outer, y: cy + Math.sin(a1) * outer },
+          { x: cx + Math.cos(a0) * outer, y: cy + Math.sin(a0) * outer },
+        ],
+        true,
+      );
+    }
+
+    // Drifting cloud puffs give the storm some movement.
+    for (let i = 0; i < 60; i += 1) {
+      const angle = (i / 60) * TAU + seconds * (i % 2 === 0 ? 0.035 : -0.028);
+      const depth = 22 + ((i * 53) % 300);
+      const px = cx + Math.cos(angle) * (radius + depth);
+      const py = cy + Math.sin(angle) * (radius + depth);
+      const puffRadius = 18 + ((i * 29) % 34);
+      g.fillStyle(i % 3 === 0 ? PALETTE.storm : 0x4b1d78, 0.14 + 0.06 * Math.sin(seconds * 1.6 + i));
+      g.fillCircle(px, py, puffRadius);
+    }
+
+    // Glowing edge with a soft pulse and rotating dashes.
+    const pulse = 0.5 + 0.5 * Math.sin(seconds * 3.2);
+    g.lineStyle(30, PALETTE.stormBright, 0.08 + pulse * 0.05);
+    g.strokeCircle(cx, cy, radius);
+    g.lineStyle(3, PALETTE.stormBright, 0.9);
+    g.strokeCircle(cx, cy, radius);
+    g.lineStyle(1.5, 0xffe6ff, 0.7);
+    g.strokeCircle(cx, cy, radius - 3);
+    for (let i = 0; i < 36; i += 1) {
+      const angle = seconds * 0.09 + (i / 36) * TAU;
+      g.lineStyle(3, PALETTE.stormBright, 0.5);
+      g.beginPath();
+      g.arc(cx, cy, radius - 9, angle, angle + 0.075);
+      g.strokePath();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Visual effects
+  // -------------------------------------------------------------------------
+
+  private spawnSpark(x: number, y: number, color: number): void {
+    const spark = this.add
+      .image(x, y, TEXTURES.spark)
+      .setTint(color)
+      .setBlendMode(Phaser.BlendModes.ADD)
+      .setDepth(42)
+      .setScale(0.7);
+
+    this.tweens.add({
+      targets: spark,
+      scale: 1.9,
+      alpha: 0,
+      duration: 120,
+      ease: 'Quad.easeOut',
+      onComplete: () => spark.destroy(),
+    });
+  }
+
+  private spawnRing(x: number, y: number, color: number, targetScale: number): void {
+    const ring = this.add
+      .image(x, y, TEXTURES.ring)
+      .setTint(color)
+      .setBlendMode(Phaser.BlendModes.ADD)
+      .setDepth(48)
+      .setScale(0.2)
+      .setAlpha(0.95);
+
+    this.tweens.add({
+      targets: ring,
+      scale: targetScale,
+      alpha: 0,
+      duration: 380,
+      ease: 'Cubic.easeOut',
+      onComplete: () => ring.destroy(),
+    });
+  }
+
+  /** Short burst on a kill: flash, shockwave, spinning husk, sparks and debris. */
+  private spawnKillEffect(x: number, y: number, rotation: number): void {
+    const husk = this.add.image(x, y, TEXTURES.shipEnemy).setRotation(rotation).setTint(0xffe2b0).setDepth(49);
+    this.tweens.add({
+      targets: husk,
+      rotation: rotation + 3.2,
+      scale: 1.5,
+      alpha: 0,
+      duration: 340,
+      ease: 'Cubic.easeOut',
+      onComplete: () => husk.destroy(),
+    });
+
+    const flash = this.add
+      .image(x, y, TEXTURES.spark)
+      .setTint(0xfff4d6)
+      .setBlendMode(Phaser.BlendModes.ADD)
+      .setDepth(51)
+      .setScale(2.6);
+    this.tweens.add({
+      targets: flash,
+      scale: 0.2,
+      alpha: 0,
+      duration: 150,
+      ease: 'Quad.easeOut',
+      onComplete: () => flash.destroy(),
+    });
+
+    this.spawnRing(x, y, PALETTE.amber, 2.1);
+    this.time.delayedCall(55, () => {
+      if (this.scene.isActive()) this.spawnRing(x, y, 0xffffff, 2.8);
+    });
+
+    const particles = this.add.particles(x, y, TEXTURES.spark, {
+      tint: [0xffffff, PALETTE.amber, PALETTE.orange, PALETTE.red],
+      speed: { min: 170, max: 640 },
+      lifespan: { min: 280, max: 680 },
+      scale: { start: 1.5, end: 0 },
+      alpha: { start: 1, end: 0 },
+      blendMode: 'ADD',
+      emitting: false,
+    });
+    particles.setDepth(50);
+    particles.explode(26);
+    this.time.delayedCall(850, () => particles.destroy());
+
+    for (let i = 0; i < 7; i += 1) {
+      const angle = (i / 7) * TAU + Phaser.Math.FloatBetween(-0.3, 0.3);
+      const distance = Phaser.Math.Between(46, 112);
+      const shard = this.add
+        .rectangle(
+          x,
+          y,
+          Phaser.Math.Between(5, 11),
+          Phaser.Math.Between(2, 4),
+          i % 2 === 0 ? 0xffd28a : 0xff8a3d,
+        )
+        .setRotation(angle)
+        .setDepth(49)
+        .setBlendMode(Phaser.BlendModes.ADD);
+      this.tweens.add({
+        targets: shard,
+        x: x + Math.cos(angle) * distance,
+        y: y + Math.sin(angle) * distance,
+        rotation: angle + Phaser.Math.FloatBetween(2, 4),
+        alpha: 0,
+        scaleX: 0.4,
+        scaleY: 0.4,
+        duration: Phaser.Math.Between(340, 520),
+        ease: 'Cubic.easeOut',
+        onComplete: () => shard.destroy(),
+      });
+    }
+
+    this.cameras.main.shake(110, 0.0038);
+  }
+
+  /** Big popping score number on a kill. */
+  private spawnKillScore(x: number, y: number, points: number): void {
+    const label = this.add
+      .text(x, y - 16, `+${points}`, {
+        fontFamily: FONTS.mono,
+        fontSize: '22px',
+        fontStyle: 'bold',
+        color: cssColor(PALETTE.cyanBright),
+        stroke: '#03101a',
+        strokeThickness: 4,
+      })
+      .setOrigin(0.5)
+      .setDepth(60)
+      .setScale(0.6);
+
+    this.tweens.add({ targets: label, scale: 1.1, duration: 130, ease: 'Back.easeOut' });
+    this.tweens.add({
+      targets: label,
+      y: y - 64,
+      alpha: 0,
+      duration: 850,
+      delay: 160,
+      ease: 'Cubic.easeOut',
+      onComplete: () => label.destroy(),
+    });
+  }
+
+  private spawnExplosion(
+    x: number,
+    y: number,
+    primaryColor: number,
+    big: boolean,
+    secondaryColor: number,
+  ): void {
+    this.spawnRing(x, y, primaryColor, big ? 2.8 : 1.15);
+
+    if (big) {
+      this.time.delayedCall(80, () => this.spawnRing(x, y, secondaryColor, 3.8));
+    }
+
+    const particles = this.add.particles(x, y, TEXTURES.spark, {
+      tint: [0xffffff, primaryColor, secondaryColor],
+      speed: { min: big ? 110 : 70, max: big ? 520 : 360 },
+      lifespan: { min: 260, max: big ? 800 : 560 },
+      scale: { start: 1.2, end: 0 },
+      alpha: { start: 1, end: 0 },
+      blendMode: 'ADD',
+      emitting: false,
+    });
+    particles.setDepth(50);
+    particles.explode(big ? 34 : 16);
+
+    this.time.delayedCall(900, () => particles.destroy());
+  }
+
+  private spawnFloatingText(x: number, y: number, message: string, color: number, fontSize = '18px'): void {
+    const label = this.add
+      .text(x, y, message, {
+        fontFamily: FONTS.mono,
+        fontSize,
+        fontStyle: 'bold',
+        color: cssColor(color),
+        stroke: '#03101a',
+        strokeThickness: 4,
+      })
+      .setOrigin(0.5)
+      .setDepth(60);
+
+    this.tweens.add({
+      targets: label,
+      y: y - 46,
+      alpha: 0,
+      duration: 850,
+      ease: 'Cubic.easeOut',
+      onComplete: () => label.destroy(),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Tutorial sandbox
+  // -------------------------------------------------------------------------
+
+  /** Draw the cyan sandbox ring and dashed guide circle around the helipad. */
+  private drawTutorialBoundary(): void {
+    const g = this.tutorialBoundary;
+    if (!g) return;
+
+    const cx = WORLD.centerX;
+    const cy = WORLD.centerY;
+    const radius = TUTORIAL_CONFIG.sandboxRadius;
+
+    g.clear();
+    g.fillStyle(PALETTE.cyan, 0.025);
+    g.fillCircle(cx, cy, radius);
+    g.lineStyle(14, PALETTE.cyan, 0.07);
+    g.strokeCircle(cx, cy, radius);
+    g.lineStyle(2, PALETTE.cyan, 0.7);
+    g.strokeCircle(cx, cy, radius);
+
+    const dashes = 28;
+    g.lineStyle(2, PALETTE.cyan, 0.3);
+    for (let i = 0; i < dashes; i += 1) {
+      const start = (i / dashes) * TAU;
+      g.beginPath();
+      g.arc(cx, cy, radius - 16, start, start + (TAU / dashes) * 0.45, false);
+      g.strokePath();
+    }
+  }
+
+  /** Keep a moving object inside the sandbox ring while the tutorial runs. */
+  private constrainToSandbox(body: Phaser.GameObjects.Container, inset: number): void {
+    const cx = WORLD.centerX;
+    const cy = WORLD.centerY;
+    const maxRadius = Math.max(1, TUTORIAL_CONFIG.sandboxRadius - inset);
+    const dx = body.x - cx;
+    const dy = body.y - cy;
+    const distance = Math.hypot(dx, dy);
+    if (distance <= maxRadius || distance === 0) return;
+
+    const nx = dx / distance;
+    const ny = dy / distance;
+    body.x = cx + nx * maxRadius;
+    body.y = cy + ny * maxRadius;
+
+    // Remove only the speed pointing out of the ring so sliding along it feels smooth.
+    const velocity = body as unknown as { vx?: number; vy?: number };
+    if (typeof velocity.vx === 'number' && typeof velocity.vy === 'number') {
+      const outward = velocity.vx * nx + velocity.vy * ny;
+      if (outward > 0) {
+        velocity.vx -= nx * outward;
+        velocity.vy -= ny * outward;
+      }
+    }
+  }
+
+  /** A still practice target. It takes a few hits, then pays credits. */
+  private spawnTutorialTarget(): void {
+    const x = WORLD.centerX + TUTORIAL_CONFIG.targetOffset.x;
+    const y = WORLD.centerY + TUTORIAL_CONFIG.targetOffset.y;
+    const radius = TUTORIAL_CONFIG.targetRadius;
+
+    const ring = this.add.graphics().setDepth(15);
+    ring.lineStyle(2, PALETTE.amber, 0.75);
+    ring.strokeCircle(x, y, radius + 12);
+    ring.lineStyle(1, PALETTE.amber, 0.35);
+    ring.strokeCircle(x, y, radius + 24);
+    ring.lineBetween(x - radius - 34, y, x - radius - 20, y);
+    ring.lineBetween(x + radius + 20, y, x + radius + 34, y);
+    ring.lineBetween(x, y - radius - 34, x, y - radius - 20);
+    ring.lineBetween(x, y + radius + 20, x, y + radius + 34);
+
+    const body = this.add
+      .image(x, y, TEXTURES.shipEnemy)
+      .setDepth(16)
+      .setScale(0.62)
+      .setRotation(-0.35)
+      .setTint(0xffc9a8)
+      .setAlpha(0.85);
+
+    // Slow idle bob so the target reads as an object, not a live enemy.
+    this.tweens.add({
+      targets: body,
+      y: y - 6,
+      duration: 1100,
+      yoyo: true,
+      repeat: -1,
+      ease: 'Sine.easeInOut',
+    });
+
+    const label = this.add
+      .text(x, y - radius - 46, 'PRACTICE DRONE', {
+        fontFamily: FONTS.mono,
+        fontSize: '11px',
+        fontStyle: 'bold',
+        color: cssColor(PALETTE.amber),
+        stroke: '#03101a',
+        strokeThickness: 4,
+      })
+      .setOrigin(0.5)
+      .setDepth(41);
+
+    this.tutorialTarget = {
+      x,
+      y,
+      radius,
+      health: TUTORIAL_CONFIG.targetHealth,
+      maxHealth: TUTORIAL_CONFIG.targetHealth,
+      body,
+      ring,
+      label,
+      defeated: false,
+    };
+    this.tutorialTargetDown = false;
+  }
+
+  private clearTutorialTarget(): void {
+    const target = this.tutorialTarget;
+    if (!target) return;
+    target.body.destroy();
+    target.ring.destroy();
+    target.label.destroy();
+    this.tutorialTarget = null;
+  }
+
+  private hitTutorialTarget(damage: number, hitX: number, hitY: number): void {
+    const target = this.tutorialTarget;
+    if (!target || target.defeated) return;
+
+    target.health = Math.max(0, target.health - damage);
+    this.spawnSpark(hitX, hitY, PALETTE.cyanBright);
+
+    if (target.health > 0) {
+      target.body.setTintFill(0xffffff);
+      this.time.delayedCall(60, () => {
+        if (target.body.scene) target.body.clearTint().setTint(0xffc9a8);
+      });
+      this.spawnFloatingText(target.x, target.y - 32, `${damage}`, PALETTE.cyanBright, '14px');
+      return;
+    }
+
+    const x = target.x;
+    const y = target.y;
+    target.defeated = true;
+    this.tutorialTargetDown = true;
+    this.clearTutorialTarget();
+
+    this.spawnKillEffect(x, y, -0.35);
+    gameState.addCredits(TUTORIAL_CONFIG.targetCredits);
+    this.spawnFloatingText(
+      x,
+      y - 26,
+      `+${TUTORIAL_CONFIG.targetCredits} CR`,
+      PALETTE.amber,
+      '20px',
+    );
+  }
+
+  /** Five orbs that add up to exactly the XP needed for level 2. */
+  private spawnTutorialOrbs(): void {
+    if (this.tutorialOrbsSpawned) return;
+    this.tutorialOrbsSpawned = true;
+
+    const count = TUTORIAL_CONFIG.orbCount;
+    const orbValue = Math.max(1, Math.ceil(xpForLevel(1) / count));
+    const baseAngle = -Math.PI / 2 + 0.3;
+
+    for (let i = 0; i < count; i += 1) {
+      const angle = baseAngle + (i / count) * TAU;
+      const radius =
+        i % 2 === 0
+          ? TUTORIAL_CONFIG.orbRadiusMax - 20
+          : TUTORIAL_CONFIG.orbRadiusMin + 20;
+      this.addXpOrb(
+        WORLD.centerX + Math.cos(angle) * radius,
+        WORLD.centerY + Math.sin(angle) * radius,
+        orbValue,
+      );
+    }
+  }
+
+  /** Spawn the single practice bot on the far side of the sandbox. */
+  private spawnTutorialBot(): void {
+    const playerDx = this.player.x - WORLD.centerX;
+    const playerDy = this.player.y - WORLD.centerY;
+    const awayAngle =
+      Math.hypot(playerDx, playerDy) > 20 ? Math.atan2(playerDy, playerDx) + Math.PI : -Math.PI / 2;
+
+    let x = WORLD.centerX + Math.cos(awayAngle) * TUTORIAL_CONFIG.botRingRadius;
+    let y = WORLD.centerY + Math.sin(awayAngle) * TUTORIAL_CONFIG.botRingRadius;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const angle = awayAngle + Phaser.Math.FloatBetween(-0.5, 0.5);
+      const radius = TUTORIAL_CONFIG.botRingRadius;
+      const nextX = WORLD.centerX + Math.cos(angle) * radius;
+      const nextY = WORLD.centerY + Math.sin(angle) * radius;
+      if (Phaser.Math.Distance.Between(nextX, nextY, this.player.x, this.player.y) >= 160) {
+        x = nextX;
+        y = nextY;
+        break;
+      }
+    }
+
+    const bountyXp =
+      ENEMY_CONFIG.bountyBaseXp + ENEMY_CONFIG.bountyPerLevelXp * Math.max(0, gameState.level - 1);
+    const bot = new Enemy(
+      this,
+      Math.round(x),
+      Math.round(y),
+      {
+        onFire: (bx, by, angle) => this.spawnBullet(this.enemyBullets, bx, by, angle, false),
+      },
+      bountyXp,
+    );
+    this.enemies.push(bot);
+    this.tutorialBot = bot;
+    this.tutorialBotDefeated = false;
+    this.spawnRing(bot.x, bot.y, PALETTE.orange, 0.9);
+    this.spawnFloatingText(bot.x, bot.y - 64, 'TRAINING RAIDER', PALETTE.orange, '15px');
+  }
+
+  private enterTutorialStep(index: number): void {
+    this.tutorialStepIndex = index;
+    const step = TUTORIAL_STEPS[index];
+    if (!step) return;
+
+    if (index > 0) {
+      this.spawnRing(this.player.x, this.player.y, PALETTE.cyan, 1.1);
+    }
+
+    if (step.id === 'shoot') this.spawnTutorialTarget();
+    else if (step.id === 'levelUp') this.spawnTutorialOrbs();
+    else if (step.id === 'bot') this.spawnTutorialBot();
+  }
+
+  /** Check the current step goal and move to the next step when it is met. */
+  private updateTutorial(): void {
+    if (!this.tutorialActive) return;
+    const step = TUTORIAL_STEPS[this.tutorialStepIndex];
+    if (!step) return;
+
+    let complete = false;
+    switch (step.id) {
+      case 'move':
+        complete =
+          Phaser.Math.Distance.Between(
+            this.player.x,
+            this.player.y,
+            this.tutorialStartX,
+            this.tutorialStartY,
+          ) >= TUTORIAL_CONFIG.moveDistance;
+        break;
+      case 'shoot':
+        complete = this.tutorialTargetDown;
+        break;
+      case 'levelUp':
+        complete = gameState.level >= 2 && gameState.pendingUpgrades === 0;
+        break;
+      case 'factory':
+        complete = this.factories.length > 0;
+        break;
+      case 'factoryUpgrade':
+        complete = this.factories.some((factory) => factory.level >= 2);
+        break;
+      case 'buyTank':
+        complete = this.countSupport('tank') > 0;
+        break;
+      case 'commandTank':
+        complete = this.supportUnits.some(
+          (unit) => unit.kind === 'tank' && unit.commandState === 'hold',
+        );
+        break;
+      case 'bot':
+        complete = this.tutorialBotDefeated;
+        break;
+    }
+
+    if (!complete) return;
+
+    if (this.tutorialStepIndex >= TUTORIAL_STEPS.length - 1) {
+      this.finishTutorial();
+      return;
+    }
+
+    this.enterTutorialStep(this.tutorialStepIndex + 1);
+  }
+
+  /** End the sandbox and open the normal arena around the player's progress. */
+  private finishTutorial(): void {
+    if (!this.tutorialActive) return;
+    this.tutorialActive = false;
+    this.tutorialStepIndex = TUTORIAL_STEPS.length;
+    this.clearTutorialTarget();
+    this.tutorialBoundary?.destroy();
+    this.tutorialBoundary = null;
+    this.tutorialBoundaryLabel?.destroy();
+    this.tutorialBoundaryLabel = null;
+
+    // Open the arena: normal enemies, world orbs and the storm start now.
+    for (let i = 0; i < ENEMY_CONFIG.count; i += 1) {
+      this.spawnEnemy();
+    }
+    while (this.worldOrbCount < EXP_CONFIG.maxWorldOrbs) {
+      if (!this.spawnWorldXpOrb()) break;
+    }
+    this.nextOrbSpawnAtMs = this.time.now + EXP_CONFIG.spawnIntervalMs;
+
+    gameState.dismissTutorial();
+
+    this.spawnRing(this.player.x, this.player.y, PALETTE.amber, 2.2);
+    this.spawnRing(this.player.x, this.player.y, PALETTE.cyan, 1.4);
+    this.spawnFloatingText(
+      this.player.x,
+      this.player.y - 46,
+      'TUTORIAL COMPLETE',
+      PALETTE.amber,
+      '20px',
+    );
+    this.spawnFloatingText(
+      this.player.x,
+      this.player.y - 74,
+      'SECTOR OPEN',
+      PALETTE.cyanBright,
+      '15px',
+    );
+  }
+
+  /** Guide card data for the HUD. Null once the sandbox tutorial is done. */
+  getTutorialGuide(): {
+    step: number;
+    total: number;
+    title: string;
+    text: string;
+    progress: string;
+  } | null {
+    if (!this.tutorialActive) return null;
+    const step = TUTORIAL_STEPS[this.tutorialStepIndex];
+    if (!step) return null;
+
+    let progress = '';
+    switch (step.id) {
+      case 'move': {
+        const moved = Math.min(
+          TUTORIAL_CONFIG.moveDistance,
+          Math.round(
+            Phaser.Math.Distance.Between(
+              this.player.x,
+              this.player.y,
+              this.tutorialStartX,
+              this.tutorialStartY,
+            ),
+          ),
+        );
+        progress = `MOVED ${moved} / ${TUTORIAL_CONFIG.moveDistance}`;
+        break;
+      }
+      case 'shoot': {
+        const hull = this.tutorialTarget ? Math.ceil(this.tutorialTarget.health) : 0;
+        progress = `TARGET HULL ${hull} / ${TUTORIAL_CONFIG.targetHealth}`;
+        break;
+      }
+      case 'levelUp': {
+        const need = xpForLevel(1);
+        progress =
+          gameState.level >= 2
+            ? 'LEVEL 2  \u00b7  PICK UPGRADE'
+            : `EXP ${Math.min(need, Math.floor(gameState.xp))} / ${need}`;
+        break;
+      }
+      case 'factory':
+        progress = `REACTORS ${this.factories.length > 0 ? 1 : 0} / 1`;
+        break;
+      case 'factoryUpgrade': {
+        const level =
+          this.factories.length > 0
+            ? Math.max(...this.factories.map((factory) => factory.level))
+            : 1;
+        progress = `REACTOR LEVEL ${Math.min(2, level)} / 2`;
+        break;
+      }
+      case 'buyTank':
+        progress = `MINI SHIPS ${Math.min(1, this.countSupport('tank'))} / 1  \u00b7  ${gameState.credits} CR`;
+        break;
+      case 'commandTank': {
+        const tank = this.supportUnits.find((unit) => unit.kind === 'tank');
+        const order = tank ? tank.commandState.toUpperCase() : 'NONE';
+        progress = `MINI SHIP ORDER ${order}`;
+        break;
+      }
+      case 'bot': {
+        const bot = this.tutorialBot;
+        const hull = bot ? Math.ceil(bot.currentHealth) : 0;
+        const maxHull = bot ? bot.maxHealthValue : ENEMY_CONFIG.maxHealth;
+        const bounty = bot
+          ? bot.bountyXp
+          : ENEMY_CONFIG.bountyBaseXp +
+            ENEMY_CONFIG.bountyPerLevelXp * Math.max(0, gameState.level - 1);
+        progress = `RAIDER HULL ${hull} / ${maxHull}  \u00b7  BOUNTY ${bounty} XP`;
+        break;
+      }
+    }
+
+    return {
+      step: this.tutorialStepIndex + 1,
+      total: TUTORIAL_STEPS.length,
+      title: step.title,
+      text: step.text,
+      progress,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Restart and cleanup
+  // -------------------------------------------------------------------------
+
+  /**
+   * Freeze the arena while the HUD upgrade picker is open, then resume it.
+   * Runs on every gameState change, including shield recharge ticks.
+   */
+  private handleStateChange(state: Readonly<GameState>): void {
+    if (state.phase !== 'playing') return;
+
+    if (state.pendingUpgrades > 0) {
+      // Do not treat a pause during a held E as a factory tap on resume.
+      this.commandHeldMs = 1000;
+      this.reticle.setVisible(false);
+      if (this.scene.isActive()) this.scene.pause();
+    } else if (this.scene.isPaused()) {
+      // Key releases during the pause are missed, so clear every held key.
+      this.upKey.reset();
+      this.leftKey.reset();
+      this.downKey.reset();
+      this.rightKey.reset();
+      this.spaceKey.reset();
+      this.enterKey.reset();
+      this.upgradeKey.reset();
+      this.buildKey.reset();
+      this.tankKey.reset();
+      this.planeKey.reset();
+      this.toggleKey.reset();
+      this.reticle.setVisible(true);
+      this.scene.resume();
+    }
+  }
+
+  /** HUD REJOIN button: start the next round after the short prompt delay. */
+  private handleRejoinRequest(): void {
+    if (this.restarting || gameState.alive) return;
+    if (this.time.now - this.deathAtMs < TIMING.deathPromptDelayMs) return;
+    this.restartRun();
+  }
+
+  private restartRun(): void {
+    if (this.restarting) return;
+    this.restarting = true;
+
+    this.input.setDefaultCursor('default');
+    this.scene.stop('HudScene');
+    this.scene.restart();
+  }
+
+  private handleShutdown(): void {
+    this.unsubscribeState?.();
+    this.unsubscribeState = undefined;
+    this.game.events.off(UNIT_UPGRADE_EVENT, this.handleUnitUpgradeRequest, this);
+    this.game.events.off(ROUND_REJOIN_EVENT, this.handleRejoinRequest, this);
+    this.input.off('pointerdown', this.handlePointerDown, this);
+    this.tutorialBoundary = null;
+    this.tutorialBoundaryLabel = null;
+    this.tutorialTarget = null;
+    this.tutorialBot = null;
+    this.input.setDefaultCursor('default');
+  }
+}
